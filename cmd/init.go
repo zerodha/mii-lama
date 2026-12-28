@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/knadh/koanf/parsers/toml"
 	"github.com/knadh/koanf/providers/env"
@@ -204,39 +206,76 @@ func initApplicationSvc(ko *koanf.Koanf) (*applicationService, error) {
 	}, nil
 }
 
+// initCapacitySvc loads the daily capacity metrics config. It returns nil if
+// the section is absent, which turns the daily push off.
 func initCapacitySvc(ko *koanf.Koanf) (*capacityService, error) {
-	var (
-		queries = map[string]string{
-			"orders_count": ko.MustString("metrics.capacity.orders_count"),
+	if !ko.Exists("metrics.capacity") {
+		return nil, nil
+	}
+
+	var segments map[int]struct {
+		Match     string  `koanf:"match"`
+		Benchmark float64 `koanf:"benchmark"`
+	}
+	if err := ko.Unmarshal("metrics.capacity.segments", &segments); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal capacity segments: %v", err)
+	}
+	if len(segments) == 0 {
+		return nil, fmt.Errorf("no segments found in the config for capacity metrics")
+	}
+
+	svc := &capacityService{query: ko.MustString("metrics.capacity.orders_count")}
+	if !strings.Contains(svc.query, "%s") {
+		return nil, fmt.Errorf("metrics.capacity.orders_count must contain %%s for the segment")
+	}
+
+	for id, seg := range segments {
+		if id < 1 || id > 4 {
+			return nil, fmt.Errorf("invalid capacity segment ID %d: must be 1 to 4", id)
 		}
-		hosts     HostConfig
-		benchmark float64
-	)
+		if seg.Match == "" || seg.Benchmark <= 0 {
+			return nil, fmt.Errorf("capacity segment %d needs a match and a benchmark above 0", id)
+		}
+		svc.segments = append(svc.segments, capacitySegment{ID: id, Match: seg.Match, Benchmark: seg.Benchmark})
+	}
+	sort.Slice(svc.segments, func(i, j int) bool { return svc.segments[i].ID < svc.segments[j].ID })
 
-	if err := ko.Unmarshal("metrics.capacity.hosts", &hosts); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal capacity hosts: %v", err)
+	var err error
+	if svc.sendAt, err = parseTimeOfDay(ko.MustString("metrics.capacity.send_at")); err != nil {
+		return nil, fmt.Errorf("invalid metrics.capacity.send_at: %v", err)
+	}
+	if svc.deadline, err = parseTimeOfDay(ko.MustString("metrics.capacity.deadline")); err != nil {
+		return nil, fmt.Errorf("invalid metrics.capacity.deadline: %v", err)
+	}
+	if svc.deadline <= svc.sendAt {
+		return nil, fmt.Errorf("metrics.capacity.deadline must be after send_at")
 	}
 
-	if len(hosts) == 0 {
-		return nil, fmt.Errorf("no hosts found in the config for capacity metrics")
+	return svc, nil
+}
+
+// parseTimeOfDay parses HH:MM into an offset from midnight.
+func parseTimeOfDay(s string) (time.Duration, error) {
+	t, err := time.Parse("15:04", s)
+	if err != nil {
+		return 0, err
 	}
-
-	benchmark = ko.MustFloat64("metrics.capacity.benchmark.orders_per_second")
-
-	return &capacityService{
-		hosts:     hosts,
-		queries:   queries,
-		benchmark: benchmark,
-	}, nil
+	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute, nil
 }
 
 // initNSEManager initialises the NSE manager.
 func initNSEManager(ko *koanf.Koanf, lo *slog.Logger) (*nse.Manager, error) {
+	applicationID := nse.DEFAULT_APPLICATION_ID
+	if ko.Exists("lama.nse.application_id") {
+		applicationID = ko.Int("lama.nse.application_id")
+	}
+
 	nseMgr, err := nse.New(lo, nse.Opts{
 		URL:             ko.MustString("lama.nse.url"),
 		LoginID:         ko.MustString("lama.nse.login_id"),
 		MemberID:        ko.MustString("lama.nse.member_id"),
 		ExchangeID:      ko.MustInt("lama.nse.exchange_id"),
+		ApplicationID:   applicationID,
 		Password:        ko.MustString("lama.nse.password"),
 		Timeout:         ko.MustDuration("lama.nse.timeout"),
 		IdleConnTimeout: ko.MustDuration("lama.nse.idle_timeout"),

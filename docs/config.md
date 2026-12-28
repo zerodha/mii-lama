@@ -14,6 +14,8 @@ You can configure `mii-lama` by creating a `config.toml` file with the following
 | `lama.nse.password`         | Defines the password for the LAMA NSE API Gateway.                                                                                                    | `redacted`                          |
 | `lama.nse.timeout`          | Sets the timeout for HTTP requests to the LAMA NSE API Gateway. The value must be in a format that time.ParseDuration can understand.                 | `30s`                               |
 | `lama.nse.exchange_id`      | Defines the exchange ID for the LAMA NSE API Gateway.                                                                                                 | `1`                                 |
+| `lama.nse.application_id`   | Defines the application ID sent with hardware, database, network and application metrics. Defaults to `1`.                                            | `1`                                 |
+| `lama.nse.user_agent`       | Sets the User-Agent header for requests to the LAMA NSE API Gateway.                                                                                  | Refer to config                     |
 | `prometheus.endpoint`       | Sets the URL for the Prometheus API.                                                                                                                  | `http://prometheus.broker.internal` |
 | `prometheus.query_path`     | Defines the endpoint for the Prometheus query API.                                                                                                    | `/api/v1/query`                     |
 | `prometheus.username`       | Sets the username for HTTP Basic Auth when accessing the Prometheus API.                                                                              | `redacted`                          |
@@ -25,6 +27,11 @@ You can configure `mii-lama` by creating a `config.toml` file with the following
 | `metrics.hardware.memory`   | Sets the Prometheus query for gathering memory usage metrics.                                                                                         | Refer to config                     |
 | `metrics.hardware.disk`     | Defines the Prometheus query for gathering disk usage metrics.                                                                                        | Refer to config                     |
 | `metrics.hardware.uptime`   | Sets the Prometheus query for gathering system uptime metrics.                                                                                        | Refer to config                     |
+| `metrics.capacity`          | Optional. Sends each segment's peak and benchmark orders once a day. Remove the section to turn it off.                                               | Refer to config                     |
+| `metrics.capacity.orders_count` | Defines the Prometheus query for the day's peak orders per second. `%s` is replaced with the segment's `match`.                                       | Refer to config                     |
+| `metrics.capacity.send_at`  | Sets the time (IST) at which to send the day's data.                                                                                                  | `23:45`                             |
+| `metrics.capacity.deadline` | Sets the time (IST) after which failed segments are no longer retried.                                                                                | `23:54`                             |
+| `metrics.capacity.segments` | Maps each exchange segment ID to its `match` and its `benchmark` in orders per second.                                                                | Refer to config                     |
 
 
 Please replace all instances of `"redacted"` with your actual credentials or values. Also, remember to replace `"%s"` placeholders in the Prometheus queries with your actual hostnames.

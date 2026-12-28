@@ -53,12 +53,6 @@ type applicationService struct {
 	queries map[string]string
 }
 
-type capacityService struct {
-	hosts     HostConfig
-	queries   map[string]string
-	benchmark float64
-}
-
 func (app *App) fetchHWMetrics() (map[int]models.HWPromResp, error) {
 	hwMetrics := make(map[int]models.HWPromResp)
 
@@ -191,107 +185,51 @@ func (app *App) fetchApplicationMetrics() (map[int]models.AppPromResp, error) {
 	appMetrics := make(map[int]models.AppPromResp)
 
 	for locationID, host := range app.applicationSvc.hosts {
-		appMetricsResp := models.AppPromResp{}
+		var (
+			appMetricsResp models.AppPromResp
+			fetched        int
+		)
 		for metric, query := range app.applicationSvc.queries {
+			// Leave a failed metric unset, so that it's omitted instead of reported as 0.
+			value, err := app.metricsMgr.Query(query)
+			if err != nil {
+				app.lo.Error("Failed to query Prometheus",
+					"host", host,
+					"metric", metric,
+					"error", err)
+				continue
+			}
+
 			switch metric {
 			case "throughput":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				appMetricsResp.Throughput = value
-
+				appMetricsResp.Throughput = &value
 			case "latency":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				// Convert seconds to microseconds as required by NSE API
-				appMetricsResp.Latency = value * 1_000_000
-
+				// The query returns seconds. The API expects milliseconds.
+				value *= 1000
+				appMetricsResp.Latency = &value
 			case "failure_count":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				appMetricsResp.FailureCount = value
-
+				appMetricsResp.FailureCount = &value
 			case "failure_auth":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				appMetricsResp.FailureAuth = value
-
+				appMetricsResp.FailureAuth = &value
 			default:
 				app.lo.Warn("Unknown application metric queried",
 					"host", host,
 					"metric", metric)
+				continue
 			}
+			fetched++
+		}
+
+		if fetched == 0 {
+			app.lo.Error("No application metrics to send", "host", host, "locationID", locationID)
+			continue
 		}
 
 		appMetrics[locationID] = appMetricsResp
-		app.lo.Debug("fetched metrics", "host", host, "locationID", locationID, "data", appMetricsResp)
+		app.lo.Debug("fetched metrics", "host", host, "locationID", locationID, "count", fetched)
 	}
 
 	return appMetrics, nil
-}
-
-func (app *App) fetchCapacityMetrics() (map[int]map[string]models.CapacityPromResp, error) {
-	capacityMetrics := make(map[int]map[string]models.CapacityPromResp)
-
-	for locationID := range app.capacitySvc.hosts {
-		capacityMetrics[locationID] = make(map[string]models.CapacityPromResp)
-
-		for metric, query := range app.capacitySvc.queries {
-			switch metric {
-			case "orders_count":
-				values, err := app.metricsMgr.QueryMap(query, "segment")
-				if err != nil {
-					app.lo.Error("Failed to fetch capacity metrics from Prometheus", "error", err)
-					continue
-				}
-
-				for segment, value := range values {
-					if _, exists := capacityMetrics[locationID][segment]; !exists {
-						capacityMetrics[locationID][segment] = models.CapacityPromResp{Segment: segment}
-					}
-					resp := capacityMetrics[locationID][segment]
-					resp.OrdersCount = value
-					capacityMetrics[locationID][segment] = resp
-				}
-
-			default:
-				app.lo.Warn("Unknown capacity metric", "metric", metric)
-			}
-		}
-
-		// Calculate utilization for each segment
-		for segment, resp := range capacityMetrics[locationID] {
-			if app.capacitySvc.benchmark > 0 {
-				resp.Utilization = (resp.OrdersCount / app.capacitySvc.benchmark) * 100
-				capacityMetrics[locationID][segment] = resp
-			}
-		}
-	}
-
-	return capacityMetrics, nil
 }
 
 func (app *App) retryPushWithSequenceSync(operation func() error, operationType, host string, locationID int) error {
@@ -309,6 +247,7 @@ func (app *App) retryPushWithSequenceSync(operation func() error, operationType,
 			app.lo.Error("Push failed after retries", "type", operationType, "error", err)
 			return err
 		}
+		app.lo.Info("Pushed metrics", "type", operationType, "host", host, "locationID", locationID)
 		break
 	}
 	return nil
@@ -336,31 +275,4 @@ func (app *App) pushApplicationMetrics(locationID int, host string, data models.
 	return app.retryPushWithSequenceSync(
 		func() error { return app.nseMgr.PushAppMetrics(locationID, host, data) },
 		"application", host, locationID)
-}
-
-// getSegmentID maps segment names to NSE segment IDs based on patterns:
-// 1=Capital Markets (NSE, BSE), 2=F&O (all -FUT/-OPT), 3=Currency Derivatives (CDS), 4=Commodity (MCX)
-func getSegmentID(segmentName string) int {
-	switch {
-	case segmentName == "NSE" || segmentName == "BSE":
-		return 1 // Capital Markets
-	case strings.Contains(segmentName, "CDS"):
-		return 3 // Currency Derivatives
-	case strings.Contains(segmentName, "MCX"):
-		return 4 // Commodity
-	case strings.Contains(segmentName, "-FUT") || strings.Contains(segmentName, "-OPT"):
-		return 2 // F&O
-	default:
-		return 1 // Default to Capital Markets
-	}
-}
-
-func (app *App) pushCapacityMetrics(locationID int, host string, data models.CapacityPromResp) error {
-	segmentID := getSegmentID(data.Segment)
-
-	return app.retryPushWithSequenceSync(
-		func() error {
-			return app.nseMgr.PushCapacityMetrics(locationID, host, data, app.capacitySvc.benchmark, segmentID)
-		},
-		"capacity", host, locationID)
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -28,8 +27,6 @@ const (
 
 	// Default application ID used for metrics
 	DEFAULT_APPLICATION_ID = 1
-	// Default market segment for capacity metrics
-	DEFAULT_MARKET_SEGMENT = 1
 )
 
 var (
@@ -76,6 +73,7 @@ type Opts struct {
 	LoginID         string
 	MemberID        string
 	ExchangeID      int
+	ApplicationID   int
 	Password        string
 	Timeout         time.Duration
 	IdleConnTimeout time.Duration
@@ -145,11 +143,10 @@ type MetricValue struct {
 
 type MetricPayload struct {
 	// -1=Not Applicable
-	// 1= Client Connectivity
-	// 2= Order Management System
-	// 3= Risk Management System
-	// 4= Exchange Connectivity
-	// In our case, it's always 1.
+	// 1=Order Management System
+	// 2=Risk Management System
+	// 3=Exchange Connectivity
+	// 4=Client Connectivity
 	ApplicationID int          `json:"applicationId"`
 	MetricData    []MetricData `json:"metricData"`
 }
@@ -244,6 +241,7 @@ func New(lo *slog.Logger, opts Opts) (*Manager, error) {
 		hwSeqID:  1,
 		dbSeqID:  1,
 		netSeqID: 1,
+		appSeqID: 1,
 		capSeqID: 1,
 	}
 
@@ -267,8 +265,6 @@ func (mgr *Manager) Login() error {
 		mgr.lo.Error("Unable to marshal login payload", "error", err)
 		return fmt.Errorf("failed to marshal login payload: %v", err)
 	}
-
-	mgr.lo.Debug("Prepared login request payload", "payload", string(payload))
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -324,7 +320,7 @@ func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPro
 	seqID := mgr.hwSeqID
 	mgr.RUnlock()
 
-	hwPayload := createHardwareReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, DEFAULT_APPLICATION_ID)
+	hwPayload := createHardwareReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(hwPayload)
 	if err != nil {
@@ -402,7 +398,7 @@ func (mgr *Manager) PushDBMetrics(locationID int, host string, data models.DBPro
 	seqID := mgr.dbSeqID
 	mgr.RUnlock()
 
-	dbPayload := createDatabaseReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, DEFAULT_APPLICATION_ID)
+	dbPayload := createDatabaseReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(dbPayload)
 	if err != nil {
@@ -477,7 +473,7 @@ func (mgr *Manager) PushNetworkMetrics(locationID int, host string, data models.
 	seqID := mgr.netSeqID
 	mgr.RUnlock()
 
-	netPayload := createNetworkReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, DEFAULT_APPLICATION_ID)
+	netPayload := createNetworkReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(netPayload)
 	if err != nil {
@@ -552,7 +548,7 @@ func (mgr *Manager) PushAppMetrics(locationID int, host string, data models.AppP
 	seqID := mgr.appSeqID
 	mgr.RUnlock()
 
-	appPayload := createAppReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, DEFAULT_APPLICATION_ID)
+	appPayload := createAppReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(appPayload)
 	if err != nil {
@@ -638,23 +634,24 @@ func createNetworkReq(metrics models.NetworkPromResp, memberId string, exchangeI
 }
 
 func createAppReq(metrics models.AppPromResp, memberId string, exchangeId, sequenceId, locationID, applicationId int) AppReq {
+	var data []MetricData
+	add := func(key string, value *float64, simple bool) {
+		if value != nil {
+			data = append(data, newMetricData(key, *value, simple))
+		}
+	}
+	add("throughput", metrics.Throughput, false)
+	add("failureTradeApi", metrics.FailureCount, true)
+	add("latency", metrics.Latency, false)
+	add("failureAuthentication", metrics.FailureAuth, true)
+
 	return AppReq{
 		MemberID:   memberId,
 		ExchangeID: exchangeId,
 		SequenceID: sequenceId,
 		LocationID: locationID,
 		Timestamp:  time.Now().Unix(),
-		Payload: []MetricPayload{
-			{
-				ApplicationID: applicationId,
-				MetricData: []MetricData{
-					newMetricData("throughput", float64(metrics.Throughput), false),
-					newMetricData("failureTradeApi", float64(metrics.FailureCount), true),
-					newMetricData("latency", float64(metrics.Latency), false),
-					newMetricData("failureAuthentication", float64(metrics.FailureAuth), true),
-				},
-			},
-		},
+		Payload:    []MetricPayload{{ApplicationID: applicationId, MetricData: data}},
 	}
 }
 
@@ -751,7 +748,7 @@ func newMetricData(key string, avg float64, simple bool) MetricData {
 }
 
 // PushCapacityMetrics sends capacity utilization metrics to NSE LAMA API.
-func (mgr *Manager) PushCapacityMetrics(locationID int, host string, data models.CapacityPromResp, benchmarkCapacity float64, segmentID int) error {
+func (mgr *Manager) PushCapacityMetrics(data models.CapacityData) error {
 	endpoint := fmt.Sprintf("%s%s", mgr.opts.URL, "/api/V1/metrics/cap-utilization")
 
 	mgr.RLock()
@@ -759,8 +756,7 @@ func (mgr *Manager) PushCapacityMetrics(locationID int, host string, data models
 	seqID := mgr.capSeqID
 	mgr.RUnlock()
 
-	// Use the provided segment ID
-	capacityPayload := createCapacityReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, segmentID, benchmarkCapacity)
+	capacityPayload := createCapacityReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID)
 
 	payload, err := json.Marshal(capacityPayload)
 	if err != nil {
@@ -768,7 +764,7 @@ func (mgr *Manager) PushCapacityMetrics(locationID int, host string, data models
 		return fmt.Errorf("failed to marshal capacity metrics payload: %v", err)
 	}
 
-	mgr.lo.Debug("Sending CAP metrics", "host", host, "seq_id", capacityPayload.SequenceID)
+	mgr.lo.Debug("Sending CAP metrics", "segment", data.Segment, "seq_id", capacityPayload.SequenceID)
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -821,8 +817,7 @@ func (mgr *Manager) PushCapacityMetrics(locationID int, host string, data models
 			return mgr.sequenceIDSyncHandler(r, "capacity")
 
 		case NSE_RESP_CODE_INVALID_REQUEST:
-			roundedOrders := math.Round(data.OrdersCount)
-			mgr.lo.Error("CAP metrics validation failed", "response_code", r.ResponseCode, "desc", r.ResponseDesc, "segment", segmentID, "orders_count", data.OrdersCount, "rounded_orders", roundedOrders, "benchmark", benchmarkCapacity)
+			mgr.lo.Error("CAP metrics validation failed", "response_code", r.ResponseCode, "desc", r.ResponseDesc, "segment", data.Segment, "peak_orders", data.PeakOrders, "benchmark", data.Benchmark)
 			return fmt.Errorf("capacity metrics request invalid: %s", r.ResponseDesc)
 
 		default:
@@ -842,26 +837,19 @@ func (mgr *Manager) PushCapacityMetrics(locationID int, host string, data models
 	return nil
 }
 
-// createCapacityReq creates a capacity utilization request for NSE's capacity metrics API.
-// Capacity metrics track peak order performance against benchmark capacity and use:
-// - "peakOrder" for maximum orders per second achieved
-// - "benchmark" for installed capacity limit
-// Values are simple numbers rather than statistical objects (min/max/avg/med) used by other metrics.
-// Segment ID maps to market segments: 1=Capital Markets, 2=F&O, 3=Currency Derivatives, 4=Commodity
-func createCapacityReq(metrics models.CapacityPromResp, memberId string, exchangeId, sequenceId, segmentId int, benchmarkCapacity float64) CapacityReq {
-	// Round orders count to nearest integer as required by API
-	roundedOrdersCount := math.Round(metrics.OrdersCount)
-
+// createCapacityReq creates the daily capacity utilization request for one segment.
+// Its payload is a single object with plain numbers, unlike the other metrics.
+func createCapacityReq(data models.CapacityData, memberId string, exchangeId, sequenceId int) CapacityReq {
 	return CapacityReq{
 		MemberID:   memberId,
 		ExchangeID: exchangeId,
 		SequenceID: sequenceId,
-		Segment:    segmentId, // Market segment for capacity tracking
+		Segment:    data.Segment,
 		Timestamp:  time.Now().Unix(),
 		Payload: CapacityPayload{
 			MetricData: []MetricData{
-				newMetricData("benchmark", benchmarkCapacity, true),  // Installed capacity benchmark (first)
-				newMetricData("peakOrder", roundedOrdersCount, true), // Peak orders per second achieved (second, rounded)
+				newMetricData("benchmark", data.Benchmark, true),
+				newMetricData("peakorder", data.PeakOrders, true),
 			},
 		},
 	}

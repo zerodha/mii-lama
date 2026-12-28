@@ -18,12 +18,13 @@ type NetworkPromResp struct {
 	PacketErrors float64 `json:"packet_errors"`
 }
 
-// AppPromResp is the response from the Prometheus HTTP API for application metrics.
+// AppPromResp holds the application metrics fetched from Prometheus.
+// A nil field means that the value is unknown and must not be sent.
 type AppPromResp struct {
-	Throughput   float64 `json:"throughput"`
-	Latency      float64 `json:"latency"`       // Response time in microseconds
-	FailureCount float64 `json:"failure_count"` // 5xx errors (Trading API failures)
-	FailureAuth  float64 `json:"failure_auth"`  // 4xx errors (Client Authentication failures)
+	Throughput   *float64 `json:"throughput"`
+	Latency      *float64 `json:"latency"`       // Response time in milliseconds
+	FailureCount *float64 `json:"failure_count"` // 5xx errors (Trading API failures)
+	FailureAuth  *float64 `json:"failure_auth"`  // 4xx errors (Client Authentication failures)
 }
 
 // AppMetric represents an individual application metric.
@@ -32,9 +33,9 @@ type AppMetric struct {
 	Value float64 `json:"value"`
 }
 
-// CapacityPromResp is the response from the Prometheus HTTP API for capacity utilization metrics.
-type CapacityPromResp struct {
-	OrdersCount float64 `json:"orders_count"`
-	Utilization float64 `json:"utilization"`
-	Segment     string  `json:"segment"` // Market segment name (e.g., "NSE", "BSE", "NSE-FUT") - used for segment ID mapping
+// CapacityData is one segment's daily peak and benchmark orders per second.
+type CapacityData struct {
+	Segment    int
+	Benchmark  float64
+	PeakOrders float64
 }

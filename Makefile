@@ -21,7 +21,7 @@ coverage:
 
 .PHONY: test
 test:
-	@go test -v
+	@go test -v ./...
 
 .PHONY: lint
 lint: ## Run all the linters.
