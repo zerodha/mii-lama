@@ -59,6 +59,13 @@ func main() {
 		exit()
 	}
 
+	// Load the optional daily capacity metrics config.
+	capacitySvc, err := initCapacitySvc(ko)
+	if err != nil {
+		lo.Error("failed to init capacity service", "error", err)
+		exit()
+	}
+
 	// Initialise the NSE manager.
 	nseMgr, err := initNSEManager(ko, lo)
 	if err != nil {
@@ -76,6 +83,7 @@ func main() {
 		dbSvc:          dbSvc,
 		networkSvc:     networkSvc,
 		applicationSvc: applicationSvc,
+		capacitySvc:    capacitySvc,
 	}
 
 	// Create a new context which is cancelled when `SIGINT`/`SIGTERM` is received.
@@ -95,6 +103,11 @@ func main() {
 
 	wg.Add(1)
 	go app.syncApplicationMetricsWorker(ctx, wg)
+
+	if capacitySvc != nil {
+		wg.Add(1)
+		go app.syncCapacityMetricsWorker(ctx, wg)
+	}
 
 	// Listen on the close channel indefinitely until a
 	// `SIGINT` or `SIGTERM` is received.

@@ -18,14 +18,24 @@ type NetworkPromResp struct {
 	PacketErrors float64 `json:"packet_errors"`
 }
 
-// AppPromResp is the response from the Prometheus HTTP API for application metrics.
+// AppPromResp holds the application metrics fetched from Prometheus.
+// A nil field means that the value is unknown and must not be sent.
 type AppPromResp struct {
-	Throughput   float64 `json:"throughput"`
-	FailureCount float64 `json:"failure_count"`
+	Throughput   *float64 `json:"throughput"`
+	Latency      *float64 `json:"latency"`       // Response time in milliseconds
+	FailureCount *float64 `json:"failure_count"` // 5xx errors (Trading API failures)
+	FailureAuth  *float64 `json:"failure_auth"`  // 4xx errors (Client Authentication failures)
 }
 
 // AppMetric represents an individual application metric.
 type AppMetric struct {
 	Name  string  `json:"name"`
 	Value float64 `json:"value"`
+}
+
+// CapacityData is one segment's daily peak and benchmark orders per second.
+type CapacityData struct {
+	Segment    int
+	Benchmark  float64
+	PeakOrders float64
 }

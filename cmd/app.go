@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zerodha/mii-lama/internal/metrics"
@@ -21,6 +22,7 @@ type App struct {
 	dbSvc          *dbService
 	networkSvc     *networkService
 	applicationSvc *applicationService
+	capacitySvc    *capacityService
 }
 
 type Opts struct {
@@ -183,137 +185,94 @@ func (app *App) fetchApplicationMetrics() (map[int]models.AppPromResp, error) {
 	appMetrics := make(map[int]models.AppPromResp)
 
 	for locationID, host := range app.applicationSvc.hosts {
-		appMetricsResp := models.AppPromResp{}
+		var (
+			appMetricsResp models.AppPromResp
+			fetched        int
+		)
 		for metric, query := range app.applicationSvc.queries {
+			// Leave a failed metric unset, so that it's omitted instead of reported as 0.
+			value, err := app.metricsMgr.Query(query)
+			if err != nil {
+				app.lo.Error("Failed to query Prometheus",
+					"host", host,
+					"metric", metric,
+					"error", err)
+				continue
+			}
+
 			switch metric {
 			case "throughput":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				appMetricsResp.Throughput = value
-
+				appMetricsResp.Throughput = &value
+			case "latency":
+				// The query returns seconds. The API expects milliseconds.
+				value *= 1000
+				appMetricsResp.Latency = &value
 			case "failure_count":
-				value, err := app.metricsMgr.Query(query)
-				if err != nil {
-					app.lo.Error("Failed to query Prometheus",
-						"host", host,
-						"metric", metric,
-						"error", err)
-					continue
-				}
-				appMetricsResp.FailureCount = value
-
+				appMetricsResp.FailureCount = &value
+			case "failure_auth":
+				appMetricsResp.FailureAuth = &value
 			default:
 				app.lo.Warn("Unknown application metric queried",
 					"host", host,
 					"metric", metric)
+				continue
 			}
+			fetched++
+		}
+
+		if fetched == 0 {
+			app.lo.Error("No application metrics to send", "host", host, "locationID", locationID)
+			continue
 		}
 
 		appMetrics[locationID] = appMetricsResp
-		app.lo.Debug("fetched metrics", "host", host, "locationID", locationID, "data", appMetricsResp)
+		app.lo.Debug("fetched metrics", "host", host, "locationID", locationID, "count", fetched)
 	}
 
 	return appMetrics, nil
 }
 
-func (app *App) pushHWMetrics(locationID int, host string, data models.HWPromResp) error {
+func (app *App) retryPushWithSequenceSync(operation func() error, operationType, host string, locationID int) error {
 	for i := 0; i < app.opts.MaxRetries; i++ {
-		if err := app.nseMgr.PushHWMetrics(locationID, host, data); err != nil {
+		if err := operation(); err != nil {
 			if i < app.opts.MaxRetries-1 {
-				app.lo.Error("Failed to push hardware metrics to NSE. Retrying...",
-					"host", host,
-					"locationID", locationID,
-					"attempt", i+1,
-					"error", err)
+				if strings.Contains(err.Error(), "sequence ID") && strings.Contains(err.Error(), "updated") {
+					app.lo.Debug("Retrying after sequence sync", "type", operationType)
+				} else {
+					app.lo.Warn("Push failed, retrying", "type", operationType, "error", err)
+				}
 				time.Sleep(app.opts.RetryInterval)
 				continue
 			}
-			app.lo.Error("Failed to push hardware metrics to NSE after max retries",
-				"host", host,
-				"locationID", locationID,
-				"max_retries", app.opts.MaxRetries,
-				"error", err)
+			app.lo.Error("Push failed after retries", "type", operationType, "error", err)
 			return err
 		}
+		app.lo.Info("Pushed metrics", "type", operationType, "host", host, "locationID", locationID)
 		break
 	}
 	return nil
+}
+
+func (app *App) pushHWMetrics(locationID int, host string, data models.HWPromResp) error {
+	return app.retryPushWithSequenceSync(
+		func() error { return app.nseMgr.PushHWMetrics(locationID, host, data) },
+		"hardware", host, locationID)
 }
 
 func (app *App) pushDBMetrics(locationID int, host string, data models.DBPromResp) error {
-	for i := 0; i < app.opts.MaxRetries; i++ {
-		if err := app.nseMgr.PushDBMetrics(locationID, host, data); err != nil {
-			if i < app.opts.MaxRetries-1 {
-				app.lo.Error("Failed to push database metrics to NSE. Retrying...",
-					"host", host,
-					"locationID", locationID,
-					"attempt", i+1,
-					"error", err)
-				time.Sleep(app.opts.RetryInterval)
-				continue
-			}
-			app.lo.Error("Failed to push database metrics to NSE after max retries",
-				"host", host,
-				"locationID", locationID,
-				"max_retries", app.opts.MaxRetries,
-				"error", err)
-			return err
-		}
-		break
-	}
-	return nil
+	return app.retryPushWithSequenceSync(
+		func() error { return app.nseMgr.PushDBMetrics(locationID, host, data) },
+		"database", host, locationID)
 }
 
 func (app *App) pushNetworkMetrics(locationID int, host string, data models.NetworkPromResp) error {
-	for i := 0; i < app.opts.MaxRetries; i++ {
-		if err := app.nseMgr.PushNetworkMetrics(locationID, host, data); err != nil {
-			if i < app.opts.MaxRetries-1 {
-				app.lo.Error("Failed to push network metrics to NSE. Retrying...",
-					"host", host,
-					"locationID", locationID,
-					"attempt", i+1,
-					"error", err)
-				time.Sleep(app.opts.RetryInterval)
-				continue
-			}
-			app.lo.Error("Failed to push network metrics to NSE after max retries",
-				"host", host,
-				"locationID", locationID,
-				"max_retries", app.opts.MaxRetries,
-				"error", err)
-			return err
-		}
-		break
-	}
-	return nil
+	return app.retryPushWithSequenceSync(
+		func() error { return app.nseMgr.PushNetworkMetrics(locationID, host, data) },
+		"network", host, locationID)
 }
 
 func (app *App) pushApplicationMetrics(locationID int, host string, data models.AppPromResp) error {
-	for i := 0; i < app.opts.MaxRetries; i++ {
-		if err := app.nseMgr.PushAppMetrics(locationID, host, data); err != nil {
-			if i < app.opts.MaxRetries-1 {
-				app.lo.Error("Failed to push application metrics to NSE. Retrying...",
-					"host", host,
-					"locationID", locationID,
-					"attempt", i+1,
-					"error", err)
-				time.Sleep(app.opts.RetryInterval)
-				continue
-			}
-			app.lo.Error("Failed to push application metrics to NSE after max retries",
-				"host", host,
-				"locationID", locationID,
-				"max_retries", app.opts.MaxRetries,
-				"error", err)
-			return err
-		}
-		break
-	}
-	return nil
+	return app.retryPushWithSequenceSync(
+		func() error { return app.nseMgr.PushAppMetrics(locationID, host, data) },
+		"application", host, locationID)
 }

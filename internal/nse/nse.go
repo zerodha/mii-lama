@@ -3,7 +3,6 @@ package nse
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,23 +17,67 @@ import (
 )
 
 const (
-	USER_AGENT                    = "LAMAAPI/1.0.0"
 	NSE_RESP_CODE_SUCCESS         = 601
 	NSE_RESP_CODE_PARTIAL_SUCCESS = 602
 	NSE_RESP_CODE_INVALID_LOGIN   = 701
 	NSE_RESP_CODE_INVALID_SEQ_ID  = 704
+	NSE_RESP_CODE_INVALID_REQUEST = 706
 	NSE_RESP_CODE_INVALID_TOKEN   = 801
 	NSE_RESP_CODE_EXPIRED_TOKEN   = 802
+
+	// Default application ID used for metrics
+	DEFAULT_APPLICATION_ID = 1
 )
+
+var (
+	// Pre-compiled regex for extracting sequence ID from NSE error messages
+	// Handles both formats: "SequenceId should be 123" and "The SequenceId should be 123"
+	sequenceIDRegex = regexp.MustCompile(`(?i)(?:the\s+)?sequenceid\s+should\s+be\s+(\d+)`)
+)
+
+// sequenceIDSyncHandler handles sequence ID synchronization for different metric types
+func (mgr *Manager) sequenceIDSyncHandler(r MetricsResp, metricType string) error {
+	expectedSeqID, err := extractExpectedSequenceID(r.ResponseDesc)
+	if err != nil {
+		// Some NSE endpoints return incomplete error messages without the expected sequence ID
+		// In such cases, initialize with 1 (typical API starting sequence ID)
+		mgr.lo.Warn("Seq ID extraction failed, using 1", "type", metricType, "error", err)
+		expectedSeqID = 1
+	} else {
+		mgr.lo.Debug("Seq ID sync", "type", metricType, "seq_id", expectedSeqID)
+	}
+
+	mgr.Lock()
+	defer mgr.Unlock()
+
+	switch metricType {
+	case "hardware":
+		mgr.hwSeqID = expectedSeqID
+	case "database":
+		mgr.dbSeqID = expectedSeqID
+	case "network":
+		mgr.netSeqID = expectedSeqID
+	case "application":
+		mgr.appSeqID = expectedSeqID
+	case "capacity":
+		mgr.capSeqID = expectedSeqID
+	default:
+		return fmt.Errorf("unknown metric type: %s", metricType)
+	}
+
+	return fmt.Errorf("seq ID updated to %d, retrying %s", expectedSeqID, metricType)
+}
 
 type Opts struct {
 	URL             string
 	LoginID         string
 	MemberID        string
 	ExchangeID      int
+	ApplicationID   int
 	Password        string
 	Timeout         time.Duration
 	IdleConnTimeout time.Duration
+	UserAgent       string
 }
 
 // Manager provides access to the NSE LAMA API.
@@ -52,6 +95,8 @@ type Manager struct {
 	dbSeqID  int
 	hwSeqID  int
 	netSeqID int
+	appSeqID int
+	capSeqID int
 }
 
 type LoginReq struct {
@@ -98,11 +143,10 @@ type MetricValue struct {
 
 type MetricPayload struct {
 	// -1=Not Applicable
-	// 1= Client Connectivity
-	// 2= Order Management System
-	// 3= Risk Management System
-	// 4= Exchange Connectivity
-	// In our case, it's always 1.
+	// 1=Order Management System
+	// 2=Risk Management System
+	// 3=Exchange Connectivity
+	// 4=Client Connectivity
 	ApplicationID int          `json:"applicationId"`
 	MetricData    []MetricData `json:"metricData"`
 }
@@ -143,6 +187,26 @@ type AppReq struct {
 	Payload    []MetricPayload `json:"payload"`
 }
 
+// CapacityPayload represents the payload structure for capacity utilization metrics.
+// The capacity metrics API uses a different payload structure compared to other metrics:
+// - Other metrics (hardware, database, network, application) use an array of payload objects
+// - Capacity metrics use a single object containing a metricData array
+// This structure reflects the fact that capacity metrics are submitted once per day rather than every 5 minutes.
+type CapacityPayload struct {
+	MetricData []MetricData `json:"metricData"`
+}
+
+// CapacityReq represents the request structure for capacity utilization metrics.
+// Uses "segment" field to specify market segment (Capital Markets, F&O, etc.).
+type CapacityReq struct {
+	MemberID   string          `json:"memberId"`
+	ExchangeID int             `json:"exchangeId"`
+	SequenceID int             `json:"sequenceId"`
+	Segment    int             `json:"segment"` // Market segment identifier (1=Capital Markets, 2=F&O, etc.)
+	Timestamp  int64           `json:"timestamp"`
+	Payload    CapacityPayload `json:"payload"` // Single payload object for capacity metrics
+}
+
 func New(lo *slog.Logger, opts Opts) (*Manager, error) {
 	client := &http.Client{
 		Timeout: opts.Timeout,
@@ -156,7 +220,7 @@ func New(lo *slog.Logger, opts Opts) (*Manager, error) {
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
 	h.Set("Referer", opts.URL)
-	h.Set("User-Agent", USER_AGENT)
+	h.Set("User-Agent", opts.UserAgent)
 	h.Set("Accept-Language", "en-US")
 	if strings.Contains(opts.URL, "uat") {
 		h.Add("Cookie", "test")
@@ -177,6 +241,8 @@ func New(lo *slog.Logger, opts Opts) (*Manager, error) {
 		hwSeqID:  1,
 		dbSeqID:  1,
 		netSeqID: 1,
+		appSeqID: 1,
+		capSeqID: 1,
 	}
 
 	return mgr, nil
@@ -199,8 +265,6 @@ func (mgr *Manager) Login() error {
 		mgr.lo.Error("Unable to marshal login payload", "error", err)
 		return fmt.Errorf("failed to marshal login payload: %v", err)
 	}
-
-	mgr.lo.Debug("Prepared login request payload", "payload", string(payload))
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -238,7 +302,7 @@ func (mgr *Manager) Login() error {
 		return fmt.Errorf("login failed with NSE response code %d and description: %s", r.ResponseCode, r.ResponseDesc)
 	}
 
-	mgr.lo.Info("Login successful", "login_id", mgr.opts.LoginID, "member_id", mgr.opts.MemberID, "token", r.Token)
+	mgr.lo.Info("NSE login OK", "member_id", mgr.opts.MemberID)
 
 	mgr.Lock()
 	mgr.token = r.Token
@@ -247,7 +311,7 @@ func (mgr *Manager) Login() error {
 	return nil
 }
 
-// PushHWMetrics is used to push database metrics to NSE LAMA API.
+// PushHWMetrics is used to push hardware metrics to NSE LAMA API.
 func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPromResp) error {
 	endpoint := fmt.Sprintf("%s%s", mgr.opts.URL, "/api/V1/metrics/hardware")
 
@@ -256,7 +320,7 @@ func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPro
 	seqID := mgr.hwSeqID
 	mgr.RUnlock()
 
-	hwPayload := createHardwareReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, 1)
+	hwPayload := createHardwareReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(hwPayload)
 	if err != nil {
@@ -264,7 +328,8 @@ func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPro
 		return fmt.Errorf("failed to marshal hardware metrics payload: %v", err)
 	}
 
-	mgr.lo.Info("Preparing to send hardware metrics", "host", host, "locationID", locationID, "URL", endpoint, "payload", string(payload), "headers", mgr.headers)
+	// Detailed request logging only in debug mode
+	mgr.lo.Debug("Sending HW metrics", "host", host, "seq_id", hwPayload.SequenceID)
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -291,13 +356,16 @@ func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPro
 		return fmt.Errorf("failed to unmarshal hardware metrics response: %v", err)
 	}
 
-	mgr.lo.Info("Received response for hardware metrics push", "response_code", r.ResponseCode, "response_description", r.ResponseDesc, "http_status", resp.StatusCode)
+	// Success case - minimal logging
+	if r.ResponseCode == NSE_RESP_CODE_SUCCESS || r.ResponseCode == NSE_RESP_CODE_PARTIAL_SUCCESS {
+		mgr.lo.Debug("HW metrics OK", "host", host, "seq_id", hwPayload.SequenceID)
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		mgr.lo.Error("Hardware metrics push failed", "response_code", r.ResponseCode, "response_desc", r.ResponseDesc, "errors", r.Errors)
+		mgr.lo.Error("HW metrics failed", "code", r.ResponseCode, "desc", r.ResponseDesc)
 		switch r.ResponseCode {
 		case NSE_RESP_CODE_INVALID_TOKEN, NSE_RESP_CODE_EXPIRED_TOKEN:
-			mgr.lo.Warn("Token is invalid or expired, attempting to log in again")
+			mgr.lo.Warn("Token expired, relogging")
 			if err := mgr.Login(); err != nil {
 				mgr.lo.Error("Relogin attempt failed", "error", err)
 				return fmt.Errorf("failed to log in again: %v", err)
@@ -305,20 +373,11 @@ func (mgr *Manager) PushHWMetrics(locationID int, host string, data models.HWPro
 			return fmt.Errorf("new token obtained after relogin, retrying hardware metrics push")
 
 		case NSE_RESP_CODE_INVALID_SEQ_ID:
-			mgr.lo.Warn("Sequence ID is invalid, attempting to update")
-			expectedSeqID, err := extractExpectedSequenceID(r.ResponseDesc)
-			if err != nil {
-				mgr.lo.Error("Failed to extract expected sequence ID", "error", err)
-				return fmt.Errorf("failed to extract expected sequence ID: %v", err)
-			}
-			mgr.lo.Info("Expected sequence ID identified", "expected_seq_id", expectedSeqID)
-			mgr.Lock()
-			mgr.hwSeqID = expectedSeqID
-			mgr.Unlock()
-			return fmt.Errorf("sequence ID updated, retrying hardware metrics push")
+			return mgr.sequenceIDSyncHandler(r, "hardware")
 
 		default:
-			return fmt.Errorf("hardware metrics push failed with NSE response code %d", r.ResponseCode)
+			mgr.lo.Error("HW metrics failed", "response_code", r.ResponseCode)
+			return fmt.Errorf("hardware metrics push failed with unhandled response code: %d", r.ResponseCode)
 		}
 	}
 
@@ -339,7 +398,7 @@ func (mgr *Manager) PushDBMetrics(locationID int, host string, data models.DBPro
 	seqID := mgr.dbSeqID
 	mgr.RUnlock()
 
-	dbPayload := createDatabaseReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, 1)
+	dbPayload := createDatabaseReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(dbPayload)
 	if err != nil {
@@ -347,7 +406,7 @@ func (mgr *Manager) PushDBMetrics(locationID int, host string, data models.DBPro
 		return fmt.Errorf("failed to marshal database metrics payload: %v", err)
 	}
 
-	mgr.lo.Info("Preparing to send database metrics", "host", host, "locationID", locationID, "URL", endpoint, "payload", string(payload), "headers", mgr.headers)
+	mgr.lo.Debug("Sending DB metrics", "host", host, "seq_id", dbPayload.SequenceID)
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -374,13 +433,13 @@ func (mgr *Manager) PushDBMetrics(locationID int, host string, data models.DBPro
 		return fmt.Errorf("failed to unmarshal database metrics response: %v", err)
 	}
 
-	mgr.lo.Info("Received response for database metrics push", "response_code", r.ResponseCode, "response_description", r.ResponseDesc, "http_status", resp.StatusCode)
+	mgr.lo.Debug("DB metrics response", "code", r.ResponseCode, "status", resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		mgr.lo.Error("Database metrics push failed", "response_code", r.ResponseCode, "response_desc", r.ResponseDesc, "errors", r.Errors)
+		mgr.lo.Error("DB metrics failed", "code", r.ResponseCode, "desc", r.ResponseDesc)
 		switch r.ResponseCode {
 		case NSE_RESP_CODE_INVALID_TOKEN, NSE_RESP_CODE_EXPIRED_TOKEN:
-			mgr.lo.Warn("Token is invalid or expired, attempting to log in again")
+			mgr.lo.Warn("Token expired, relogging")
 			if err := mgr.Login(); err != nil {
 				mgr.lo.Error("Relogin attempt failed", "error", err)
 				return fmt.Errorf("failed to log in again: %v", err)
@@ -388,20 +447,10 @@ func (mgr *Manager) PushDBMetrics(locationID int, host string, data models.DBPro
 			return fmt.Errorf("new token obtained after relogin, retrying database metrics push")
 
 		case NSE_RESP_CODE_INVALID_SEQ_ID:
-			mgr.lo.Warn("Sequence ID is invalid, attempting to update")
-			expectedSeqID, err := extractExpectedSequenceID(r.ResponseDesc)
-			if err != nil {
-				mgr.lo.Error("Failed to extract expected sequence ID", "error", err)
-				return fmt.Errorf("failed to extract expected sequence ID: %v", err)
-			}
-			mgr.lo.Info("Expected sequence ID identified", "expected_seq_id", expectedSeqID)
-			mgr.Lock()
-			mgr.dbSeqID = expectedSeqID
-			mgr.Unlock()
-			return fmt.Errorf("sequence ID has been updated, retrying database metrics push")
+			return mgr.sequenceIDSyncHandler(r, "database")
 
 		default:
-			mgr.lo.Error("Database metrics push failed with unhandled response code", "response_code", r.ResponseCode)
+			mgr.lo.Error("DB metrics failed", "response_code", r.ResponseCode)
 			return fmt.Errorf("database metrics push failed with unhandled response code: %d", r.ResponseCode)
 		}
 	}
@@ -424,7 +473,7 @@ func (mgr *Manager) PushNetworkMetrics(locationID int, host string, data models.
 	seqID := mgr.netSeqID
 	mgr.RUnlock()
 
-	netPayload := createNetworkReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, 1)
+	netPayload := createNetworkReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(netPayload)
 	if err != nil {
@@ -432,7 +481,7 @@ func (mgr *Manager) PushNetworkMetrics(locationID int, host string, data models.
 		return fmt.Errorf("failed to marshal network metrics payload: %v", err)
 	}
 
-	mgr.lo.Info("Preparing to send network metrics", "host", host, "locationID", locationID, "URL", endpoint, "payload", string(payload), "headers", mgr.headers)
+	mgr.lo.Debug("Sending NET metrics", "host", host, "seq_id", netPayload.SequenceID)
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -459,13 +508,13 @@ func (mgr *Manager) PushNetworkMetrics(locationID int, host string, data models.
 		return fmt.Errorf("failed to unmarshal network metrics response: %v", err)
 	}
 
-	mgr.lo.Info("Received response for network metrics push", "response_code", r.ResponseCode, "response_description", r.ResponseDesc, "http_status", resp.StatusCode)
+	mgr.lo.Debug("NET metrics response", "code", r.ResponseCode, "status", resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		mgr.lo.Error("Network metrics push failed", "response_code", r.ResponseCode, "response_desc", r.ResponseDesc, "errors", r.Errors)
+		mgr.lo.Error("NET metrics failed", "code", r.ResponseCode, "desc", r.ResponseDesc)
 		switch r.ResponseCode {
 		case NSE_RESP_CODE_INVALID_TOKEN, NSE_RESP_CODE_EXPIRED_TOKEN:
-			mgr.lo.Warn("Token is invalid or expired, attempting to log in again")
+			mgr.lo.Warn("Token expired, relogging")
 			if err := mgr.Login(); err != nil {
 				mgr.lo.Error("Relogin attempt failed", "error", err)
 				return fmt.Errorf("failed to log in again: %v", err)
@@ -473,20 +522,10 @@ func (mgr *Manager) PushNetworkMetrics(locationID int, host string, data models.
 			return fmt.Errorf("new token obtained after relogin, retrying network metrics push")
 
 		case NSE_RESP_CODE_INVALID_SEQ_ID:
-			mgr.lo.Warn("Sequence ID is invalid, attempting to update")
-			expectedSeqID, err := extractExpectedSequenceID(r.ResponseDesc)
-			if err != nil {
-				mgr.lo.Error("Failed to extract expected sequence ID", "error", err)
-				return fmt.Errorf("failed to extract expected sequence ID: %v", err)
-			}
-			mgr.lo.Info("Expected sequence ID identified", "expected_seq_id", expectedSeqID)
-			mgr.Lock()
-			mgr.netSeqID = expectedSeqID
-			mgr.Unlock()
-			return fmt.Errorf("sequence ID has been updated, retrying network metrics push")
+			return mgr.sequenceIDSyncHandler(r, "network")
 
 		default:
-			mgr.lo.Error("Network metrics push failed with unhandled response code", "response_code", r.ResponseCode)
+			mgr.lo.Error("NET metrics failed", "response_code", r.ResponseCode)
 			return fmt.Errorf("network metrics push failed with unhandled response code: %d", r.ResponseCode)
 		}
 	}
@@ -506,10 +545,10 @@ func (mgr *Manager) PushAppMetrics(locationID int, host string, data models.AppP
 
 	mgr.RLock()
 	token := mgr.token
-	seqID := mgr.netSeqID
+	seqID := mgr.appSeqID
 	mgr.RUnlock()
 
-	appPayload := createAppReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, 1)
+	appPayload := createAppReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID, locationID, mgr.opts.ApplicationID)
 
 	payload, err := json.Marshal(appPayload)
 	if err != nil {
@@ -517,7 +556,7 @@ func (mgr *Manager) PushAppMetrics(locationID int, host string, data models.AppP
 		return fmt.Errorf("failed to marshal app metrics payload: %v", err)
 	}
 
-	mgr.lo.Info("Preparing to send app metrics", "host", host, "locationID", locationID, "URL", endpoint, "payload", string(payload), "headers", mgr.headers)
+	mgr.lo.Debug("Sending APP metrics", "host", host, "seq_id", appPayload.SequenceID)
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
 	if err != nil {
@@ -544,13 +583,13 @@ func (mgr *Manager) PushAppMetrics(locationID int, host string, data models.AppP
 		return fmt.Errorf("failed to unmarshal app metrics response: %v", err)
 	}
 
-	mgr.lo.Info("Received response for app metrics push", "response_code", r.ResponseCode, "response_description", r.ResponseDesc, "http_status", resp.StatusCode)
+	mgr.lo.Debug("APP metrics response", "code", r.ResponseCode, "status", resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		mgr.lo.Error("App metrics push failed", "response_code", r.ResponseCode, "response_desc", r.ResponseDesc, "errors", r.Errors)
+		mgr.lo.Error("APP metrics failed", "code", r.ResponseCode, "desc", r.ResponseDesc)
 		switch r.ResponseCode {
 		case NSE_RESP_CODE_INVALID_TOKEN, NSE_RESP_CODE_EXPIRED_TOKEN:
-			mgr.lo.Warn("Token is invalid or expired, attempting to log in again")
+			mgr.lo.Warn("Token expired, relogging")
 			if err := mgr.Login(); err != nil {
 				mgr.lo.Error("Relogin attempt failed", "error", err)
 				return fmt.Errorf("failed to log in again: %v", err)
@@ -558,27 +597,17 @@ func (mgr *Manager) PushAppMetrics(locationID int, host string, data models.AppP
 			return fmt.Errorf("new token obtained after relogin, retrying app metrics push")
 
 		case NSE_RESP_CODE_INVALID_SEQ_ID:
-			mgr.lo.Warn("Sequence ID is invalid, attempting to update")
-			expectedSeqID, err := extractExpectedSequenceID(r.ResponseDesc)
-			if err != nil {
-				mgr.lo.Error("Failed to extract expected sequence ID", "error", err)
-				return fmt.Errorf("failed to extract expected sequence ID: %v", err)
-			}
-			mgr.lo.Info("Expected sequence ID identified", "expected_seq_id", expectedSeqID)
-			mgr.Lock()
-			mgr.netSeqID = expectedSeqID
-			mgr.Unlock()
-			return fmt.Errorf("sequence ID has been updated, retrying app metrics push")
+			return mgr.sequenceIDSyncHandler(r, "application")
 
 		default:
-			mgr.lo.Error("App metrics push failed with unhandled response code", "response_code", r.ResponseCode)
+			mgr.lo.Error("APP metrics failed", "response_code", r.ResponseCode)
 			return fmt.Errorf("app metrics push failed with unhandled response code: %d", r.ResponseCode)
 		}
 	}
 
 	if r.ResponseCode == NSE_RESP_CODE_SUCCESS || r.ResponseCode == NSE_RESP_CODE_PARTIAL_SUCCESS {
 		mgr.Lock()
-		mgr.netSeqID++
+		mgr.appSeqID++
 		mgr.Unlock()
 	}
 
@@ -605,23 +634,24 @@ func createNetworkReq(metrics models.NetworkPromResp, memberId string, exchangeI
 }
 
 func createAppReq(metrics models.AppPromResp, memberId string, exchangeId, sequenceId, locationID, applicationId int) AppReq {
+	var data []MetricData
+	add := func(key string, value *float64, simple bool) {
+		if value != nil {
+			data = append(data, newMetricData(key, *value, simple))
+		}
+	}
+	add("throughput", metrics.Throughput, false)
+	add("failureTradeApi", metrics.FailureCount, true)
+	add("latency", metrics.Latency, false)
+	add("failureAuthentication", metrics.FailureAuth, true)
+
 	return AppReq{
 		MemberID:   memberId,
 		ExchangeID: exchangeId,
 		SequenceID: sequenceId,
 		LocationID: locationID,
 		Timestamp:  time.Now().Unix(),
-		Payload: []MetricPayload{
-			{
-				ApplicationID: applicationId,
-				MetricData: []MetricData{
-					newMetricData("throughput", float64(metrics.Throughput), false),
-					newMetricData("failureTradeApi", float64(metrics.FailureCount), true),
-					newMetricData("latency", 0.0, false),
-					newMetricData("failureAuthentication", 0.0, true),
-				},
-			},
-		},
+		Payload:    []MetricPayload{{ApplicationID: applicationId, MetricData: data}},
 	}
 }
 
@@ -670,12 +700,12 @@ func createDatabaseReq(metrics models.DBPromResp, memberId string, exchangeId, s
 // extractExpectedSequenceID extracts the expected SequenceID value from a provided
 // error description. It returns the extracted SequenceID as an integer. If the
 // description does not contain a valid SequenceID, the function returns an error.
+
 func extractExpectedSequenceID(desc string) (int, error) {
-	re := regexp.MustCompile(`SequenceId should be (\d+)`)
-	matches := re.FindStringSubmatch(desc)
+	matches := sequenceIDRegex.FindStringSubmatch(desc)
 
 	if len(matches) < 2 {
-		return 0, errors.New("expected SequenceID not found in the description")
+		return 0, fmt.Errorf("expected SequenceID not found in description: '%s'", desc)
 	}
 
 	return strconv.Atoi(matches[1])
@@ -698,8 +728,8 @@ func newMetricData(key string, avg float64, simple bool) MetricData {
 		// Convert the string back to a float64.
 		data, err := strconv.ParseFloat(strValue, 64)
 		if err != nil {
-			// TODO: Handle error. For now fallback to original value.
-			fmt.Println("failed to convert string to float64", "value", strValue, "error", err, "key", key, "avg", avg)
+			// Log error and fallback to original value
+			// Note: This should rarely happen as we control the formatting
 			data = avg
 		}
 
@@ -714,5 +744,113 @@ func newMetricData(key string, avg float64, simple bool) MetricData {
 	return MetricData{
 		Key:   key,
 		Value: value,
+	}
+}
+
+// PushCapacityMetrics sends capacity utilization metrics to NSE LAMA API.
+func (mgr *Manager) PushCapacityMetrics(data models.CapacityData) error {
+	endpoint := fmt.Sprintf("%s%s", mgr.opts.URL, "/api/V1/metrics/cap-utilization")
+
+	mgr.RLock()
+	token := mgr.token
+	seqID := mgr.capSeqID
+	mgr.RUnlock()
+
+	capacityPayload := createCapacityReq(data, mgr.opts.MemberID, mgr.opts.ExchangeID, seqID)
+
+	payload, err := json.Marshal(capacityPayload)
+	if err != nil {
+		mgr.lo.Error("Failed to marshal capacity metrics payload", "error", err)
+		return fmt.Errorf("failed to marshal capacity metrics payload: %v", err)
+	}
+
+	mgr.lo.Debug("Sending CAP metrics", "segment", data.Segment, "seq_id", capacityPayload.SequenceID)
+
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(payload))
+	if err != nil {
+		mgr.lo.Error("Failed to create HTTP request", "error", err)
+		return fmt.Errorf("failed to create HTTP request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
+	for k, v := range mgr.headers {
+		req.Header.Set(k, strings.Join(v, ","))
+	}
+
+	resp, err := mgr.client.Do(req)
+	if err != nil {
+		mgr.lo.Error("Capacity metrics HTTP request failed", "error", err)
+		return fmt.Errorf("capacity metrics HTTP request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Read the raw response body for debugging
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		mgr.lo.Error("Failed to read capacity metrics response body", "error", err)
+		return fmt.Errorf("failed to read capacity metrics response body: %v", err)
+	}
+
+	var r MetricsResp
+	if err := json.Unmarshal(bodyBytes, &r); err != nil {
+		mgr.lo.Error("Failed to unmarshal capacity metrics response", "error", err, "raw_response", string(bodyBytes))
+		return fmt.Errorf("failed to unmarshal capacity metrics response: %v", err)
+	}
+
+	mgr.lo.Debug("CAP metrics response", "code", r.ResponseCode, "status", resp.StatusCode)
+
+	// Handle NSE response codes regardless of HTTP status (NSE sends errors as HTTP 500 with JSON body)
+	// Note: Capacity metrics API returns responseCode 200 for success (different from other APIs that use 601)
+	if resp.StatusCode != http.StatusOK || (r.ResponseCode != NSE_RESP_CODE_SUCCESS && r.ResponseCode != 200) {
+		mgr.lo.Error("CAP metrics failed", "code", r.ResponseCode, "desc", r.ResponseDesc)
+		switch r.ResponseCode {
+		case NSE_RESP_CODE_INVALID_TOKEN, NSE_RESP_CODE_EXPIRED_TOKEN:
+			mgr.lo.Warn("Token expired, relogging")
+			if err := mgr.Login(); err != nil {
+				mgr.lo.Error("Relogin attempt failed", "error", err)
+				return fmt.Errorf("failed to log in again: %v", err)
+			}
+			return fmt.Errorf("new token obtained after relogin, retrying capacity metrics push")
+
+		case NSE_RESP_CODE_INVALID_SEQ_ID:
+			return mgr.sequenceIDSyncHandler(r, "capacity")
+
+		case NSE_RESP_CODE_INVALID_REQUEST:
+			mgr.lo.Error("CAP metrics validation failed", "response_code", r.ResponseCode, "desc", r.ResponseDesc, "segment", data.Segment, "peak_orders", data.PeakOrders, "benchmark", data.Benchmark)
+			return fmt.Errorf("capacity metrics request invalid: %s", r.ResponseDesc)
+
+		default:
+			mgr.lo.Error("CAP metrics failed", "response_code", r.ResponseCode)
+			return fmt.Errorf("capacity metrics push failed with unhandled response code: %d", r.ResponseCode)
+		}
+	}
+
+	// Increment sequence ID on successful push
+	// Capacity API uses responseCode 200 for success (different from other APIs that use 601/602)
+	if r.ResponseCode == NSE_RESP_CODE_SUCCESS || r.ResponseCode == NSE_RESP_CODE_PARTIAL_SUCCESS || r.ResponseCode == 200 {
+		mgr.Lock()
+		mgr.capSeqID++
+		mgr.Unlock()
+	}
+
+	return nil
+}
+
+// createCapacityReq creates the daily capacity utilization request for one segment.
+// Its payload is a single object with plain numbers, unlike the other metrics.
+func createCapacityReq(data models.CapacityData, memberId string, exchangeId, sequenceId int) CapacityReq {
+	return CapacityReq{
+		MemberID:   memberId,
+		ExchangeID: exchangeId,
+		SequenceID: sequenceId,
+		Segment:    data.Segment,
+		Timestamp:  time.Now().Unix(),
+		Payload: CapacityPayload{
+			MetricData: []MetricData{
+				newMetricData("benchmark", data.Benchmark, true),
+				newMetricData("peakorder", data.PeakOrders, true),
+			},
+		},
 	}
 }

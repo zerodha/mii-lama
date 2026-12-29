@@ -1,10 +1,11 @@
 [app]
-log_level = "debug" # To enable debug logging, level should be `debug`.
+log_level = "info" # To enable debug logging, level should be `debug`.
 max_retries = 3 # Maximum number of retries for a failed request.
 retry_interval = "5s" # Interval at which the app should retry if the previous request failed.
 sync_interval = "5m" # Interval at which the app should fetch data from metrics store.
 
 [lama.nse]
+application_id = 1 # 1=Order Management, 2=Risk Management, 3=Exchange Connectivity, 4=Client Connectivity
 exchange_id = 1 # 1=National Stock Exchange
 idle_timeout = "5m" # Idle timeout for HTTP requests
 login_id = "redacted"
@@ -12,6 +13,7 @@ member_id = "redacted"
 password = "redacted"
 timeout = "30s" # Timeout for HTTP requests
 url = "https://lama.nse.internal" # Endpoint for NSE LAMA API Gateway
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" # User-Agent header for HTTP requests
 
 [prometheus]
 endpoint = "http://prometheus:9090" # Endpoint for Prometheus API
@@ -49,8 +51,34 @@ packet_errors = 'sum(rate(node_network_receive_errs_total{hostname="%s"}[5m])) +
 
 [metrics.application]
 failure_count = 'sum(sum without (hostname, instance, server) (rate(haproxy_server_http_responses_total{job="my-app",code="5xx",proxy="my-backend"}[5m]))) by (code)'
+failure_auth = 'sum(sum without (hostname, instance, server) (rate(haproxy_server_http_responses_total{job="my-app",code="4xx",proxy="my-backend"}[5m]))) by (code)'
+latency = 'avg(haproxy_backend_response_time_average_seconds{job="my-app",proxy="my-backend"})' # In seconds. Sent in milliseconds.
 throughput = 'sum(sum without (hostname, instance, server) (rate(haproxy_server_http_responses_total{job="my-app",proxy="my-backend"}[5m]))) by (proxy)'
 
 [metrics.application.hosts]
 1 = "app-1.1.1.1"
 2 = "app-1.1.1.2"
+
+# Peak and benchmark orders, sent once a day for each segment. Remove this section to turn it off.
+[metrics.capacity]
+deadline = "23:54" # Stop retrying at this time (IST). The exchange's cut-off is 23:55.
+# Highest orders per second today. %s is replaced with the segment's `match`.
+orders_count = 'max_over_time(sum(rate(orders_total{segment=~"%s"}[30s]))[23h45m:10s])'
+send_at = "23:45" # Time to send the day's data (IST)
+
+# Segment IDs: 1=Capital Markets, 2=Futures & Options, 3=Currency Derivatives, 4=Commodity
+[metrics.capacity.segments.1]
+benchmark = 1000 # Installed capacity in orders per second
+match = "NSE"
+
+[metrics.capacity.segments.2]
+benchmark = 1000
+match = "NFO-.*"
+
+[metrics.capacity.segments.3]
+benchmark = 1000
+match = "CDS-.*"
+
+[metrics.capacity.segments.4]
+benchmark = 1000
+match = "NCO-.*"
